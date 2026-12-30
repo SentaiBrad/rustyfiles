@@ -16,6 +16,9 @@ use rf_win::weather::Condition;
 
 /// Space between the island's edge and its first / last item.
 pub const SIDE_PAD: f32 = 8.0;
+/// The strip at the island's end that takes the drag of its width: the padding and a little of the last item. The padding alone was hard
+/// to get hold of beside the search, and the glass's round corners take some of it (issue 7201).
+pub const RESIZE_GRAB: f32 = SIDE_PAD + 4.0;
 /// The Windows logo button (a square).
 pub const LOGO: f32 = 32.0;
 /// Gap between the logo and the search field.
@@ -170,6 +173,19 @@ pub fn search_for(mode: crate::settings::DockSearch, room: rf_win::dock::monitor
     }
 }
 
+/// The left island's dragged width (`Settings::dock_left_width`, 0: automatic) once the search goes from `from` to `to`: the room the user
+/// left after the search stays the same. The width was kept as it was, and an icon in place of the field left the field's room empty
+/// (issue 7201). `vertical`: on a side edge the field is a button too.
+pub fn dragged_width_for_search(width: f32, from: crate::settings::DockSearch, to: crate::settings::DockSearch, vertical: bool) -> f32 {
+    use crate::settings::DockSearch;
+    let part = |s| match s {
+        DockSearch::Field if !vertical => LOGO_GAP + SEARCH_W,
+        DockSearch::Field | DockSearch::Icon => LOGO_GAP + SEARCH_BUTTON,
+        DockSearch::Hidden => 0.0,
+    };
+    if width <= 0.0 { 0.0 } else { (width + part(to) - part(from)).max(0.0) }
+}
+
 /// The search shrunk to a button on a narrow secondary monitor: as big as the logo, with the search picture in it.
 pub const SEARCH_BUTTON: f32 = LOGO;
 
@@ -245,7 +261,7 @@ pub const RIGHT_SEP_HEIGHT: f32 = 20.0;
 const CLOCK_CHAR: f32 = 7.0;
 /// The clock block is never narrower than a ten character date ("12.11.2026"), so 9:59 -> 10:00 does not move the island.
 const CLOCK_MIN_CHARS: usize = 10;
-/// Padding inside the clock block, so its click target is not tight around the digits.
+/// Padding inside the clock block, on each side of its text, so its click target is not tight around the digits.
 pub const CLOCK_PAD: f32 = 8.0;
 /// The clock block's height (its click target).
 pub const CLOCK_H: f32 = 36.0;
@@ -540,10 +556,21 @@ pub fn task_rest_layout(slots: &[Slot], running_per_slot: &[bool], width: f32) -
 
 /// The middle island's row for `Settings::dock_combine` (issue 3428), from the list with an item for each app, and the window
 /// buttons that have no place in `room` ([`overflow`]). With "Always" it is that list, untouched.
-pub fn row_for(combine: crate::settings::DockCombine, apps: Vec<DockItem>, seen: &mut Vec<isize>, foreground: isize, room: Option<f32>, titles: bool, open: &[isize]) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
+///
+/// `front` is the island's memory of the window of this row that was last in front. The Dock's own list of the hidden windows, or
+/// the desktop, takes the foreground from it, and without the memory no button was kept: the window just chosen from that list
+/// left the row again while the list was open.
+pub fn row_for(combine: crate::settings::DockCombine, apps: Vec<DockItem>, seen: &mut Vec<isize>, foreground: isize, room: Option<f32>, titles: bool, open: &[isize], front: &mut isize) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
     use crate::settings::DockCombine;
     if combine == DockCombine::Always {
         return (apps, Vec::new());
+    }
+    let listed = |w: isize| apps.iter().any(|i| matches!(i, DockItem::App(a) if a.windows.contains(&w)));
+    if listed(foreground) {
+        *front = foreground;
+    } else if !listed(*front) {
+        // (closed, or gone to another dock: it is not kept a place for when it comes back)
+        *front = 0;
     }
     let whole = match room {
         Some(room) if combine == DockCombine::Full => combined_when_full(&apps, room, titles),
@@ -551,7 +578,7 @@ pub fn row_for(combine: crate::settings::DockCombine, apps: Vec<DockItem>, seen:
     };
     let buttons = rf_win::dock::model::split_windows(apps, seen, foreground, open, &whole);
     match room {
-        Some(room) => overflow(buttons, room, titles),
+        Some(room) => overflow(buttons, room, titles, *front),
         None => (buttons, Vec::new()),
     }
 }
@@ -587,12 +614,26 @@ fn overflow_place(items: &[DockItem]) -> usize {
     items.iter().rposition(|i| matches!(i, DockItem::App(a) if a.running() || a.pinned)).map_or(0, |ix| ix + 1)
 }
 
+/// Puts the overflow button into a list, at [`overflow_place`]. Of the lines right after it one is left, and none at the list's
+/// end: with every running app that is not pinned behind the button, the line between the pins and them stood beside the places'
+/// line, or ended the row. A line no button is left before goes too (every pinned app behind the button, one that is not pinned in
+/// front). The row and the list with an item for each app ([`apps_in_row`]) have the same lines, so both lose the same ones.
+fn put_overflow(items: &mut Vec<DockItem>) {
+    let at = overflow_place(items);
+    let lines = items[at..].iter().take_while(|i| matches!(i, DockItem::Separator)).count();
+    let left = usize::from(at + lines < items.len());
+    items.drain(at..at + lines.saturating_sub(left));
+    items.insert(at, DockItem::Overflow);
+    let leading = items.iter().take_while(|i| matches!(i, DockItem::Separator)).count();
+    items.drain(..leading);
+}
+
 /// The list [`row_for`] was given, in step with the row it made: an app with no button left is left out and the overflow button
 /// stands where it does in the row, so each item is one run of the row (`model::runs`). The drag and the pin file go by it.
 pub fn apps_in_row(mut apps: Vec<DockItem>, hidden: &[rf_win::dock::DockApp]) -> Vec<DockItem> {
     if !hidden.is_empty() {
         apps.retain(|i| !wholly_hidden(i, hidden));
-        apps.insert(overflow_place(&apps), DockItem::Overflow);
+        put_overflow(&mut apps);
     }
     apps
 }
@@ -661,8 +702,9 @@ pub fn linked_saving(linked: &[bool]) -> f32 {
 }
 
 /// The buttons with no room in `room` even at their least ([`least_width`]) are taken out and returned, and [`DockItem::Overflow`]
-/// goes in for them: the row's last window buttons, never the one in front, never a pin that does not run.
-pub fn overflow(items: Vec<DockItem>, room: f32, titles: bool) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
+/// goes in for them: the row's last window buttons, never the one in front or last in front (`keep`, see [`row_for`]), never a pin
+/// that does not run.
+pub fn overflow(items: Vec<DockItem>, room: f32, titles: bool, keep: isize) -> (Vec<DockItem>, Vec<rf_win::dock::DockApp>) {
     let mut over = least_width(&items, titles) - room;
     if over <= 0.0 {
         return (items, Vec::new());
@@ -672,7 +714,7 @@ pub fn overflow(items: Vec<DockItem>, room: f32, titles: bool) -> (Vec<DockItem>
     for item in items.into_iter().rev() {
         let least = least_item_width(&item, titles);
         match item {
-            DockItem::App(a) if over > 0.0 && a.running() && !a.active => {
+            DockItem::App(a) if over > 0.0 && a.running() && !a.active && !a.windows.contains(&keep) => {
                 over -= least + magnify::MIN_GAP;
                 hidden.push(a);
             }
@@ -682,7 +724,7 @@ pub fn overflow(items: Vec<DockItem>, room: f32, titles: bool) -> (Vec<DockItem>
     shown.reverse();
     hidden.reverse();
     if !hidden.is_empty() {
-        shown.insert(overflow_place(&shown), DockItem::Overflow);
+        put_overflow(&mut shown);
     }
     (shown, hidden)
 }
@@ -932,6 +974,20 @@ mod tests {
             assert!(side >= last, "frame {i}: {side} after {last}");
             last = side;
         }
+    }
+
+    #[test]
+    fn a_dragged_width_keeps_its_free_room_when_the_search_changes() {
+        use crate::settings::DockSearch::{Field, Hidden, Icon};
+        let free = 100.0;
+        let with = |search| left_width_with(search, None, None) + free;
+        use rf_win::dock::monitors::Search;
+        let (field, icon, none) = (with(Some(Search::Field)), with(Some(Search::Button)), with(None));
+        assert_eq!(dragged_width_for_search(field, Field, Icon, false), icon);
+        assert_eq!(dragged_width_for_search(icon, Icon, Hidden, false), none);
+        assert_eq!(dragged_width_for_search(none, Hidden, Field, false), field);
+        assert_eq!(dragged_width_for_search(0.0, Hidden, Field, false), 0.0, "automatic stays automatic");
+        assert_eq!(dragged_width_for_search(200.0, Field, Icon, true), 200.0, "a side edge shows a button for both");
     }
 
     #[test]
@@ -1589,28 +1645,28 @@ mod overflow_tests {
     #[test]
     fn the_last_window_buttons_without_room_stand_behind_a_button_after_the_last_app() {
         // room for all at their least: nothing is hidden and no button is added
-        let (shown, hidden) = overflow(row(), 601.0, true);
+        let (shown, hidden) = overflow(row(), 601.0, true, 0);
         assert_eq!((shown, hidden.len()), (row(), 0));
         // one unit short: the last window button goes, and the overflow button's own place is paid for by it
-        let (shown, hidden) = overflow(row(), 600.0, true);
+        let (shown, hidden) = overflow(row(), 600.0, true, 0);
         assert_eq!(names(&shown), "P A1 A2 B3 B4 more | place place");
         assert_eq!(hidden_names(&hidden), [5]);
         assert!(least_width(&shown, true) <= 600.0, "what is left fits");
-        let (shown, hidden) = overflow(row(), 500.0, true);
+        let (shown, hidden) = overflow(row(), 500.0, true, 0);
         assert_eq!(names(&shown), "P A1 A2 B3 more | place place");
         assert_eq!(hidden_names(&hidden), [4, 5]);
         assert!(least_width(&shown, true) <= 500.0);
         // very little room: the window in front and the pin stay, whatever the room; the hidden ones keep the row's order
-        let (shown, hidden) = overflow(row(), 100.0, true);
+        let (shown, hidden) = overflow(row(), 100.0, true, 0);
         assert_eq!(names(&shown), "P A2 more | place place");
         assert_eq!(hidden_names(&hidden), [1, 3, 4, 5]);
         // without titles: icons at their own size, then the overflow
-        assert_eq!(overflow(row(), 393.0, false).1.len(), 0);
-        assert_eq!(hidden_names(&overflow(row(), 392.0, false).1), [4, 5]);
+        assert_eq!(overflow(row(), 393.0, false, 0).1.len(), 0);
+        assert_eq!(hidden_names(&overflow(row(), 392.0, false, 0).1), [4, 5]);
         // nothing to hide: the row is left as it is (it shrinks as it always did)
         let pins = vec![button("P", None, false), button("Q", None, false)];
-        assert_eq!(overflow(pins.clone(), 10.0, true), (pins, Vec::new()));
-        assert_eq!(overflow(Vec::new(), 0.0, true), (Vec::new(), Vec::new()));
+        assert_eq!(overflow(pins.clone(), 10.0, true, 0), (pins, Vec::new()));
+        assert_eq!(overflow(Vec::new(), 0.0, true, 0), (Vec::new(), Vec::new()));
     }
 
     /// Off means off: with "Always" the row is the list it was given, whatever the room, and nothing is kept.
@@ -1620,7 +1676,7 @@ mod overflow_tests {
         let apps = vec![button("P", None, false), app("A", &[1, 2, 3], true), app("B", &[4], false), DockItem::Separator, DockItem::Place(Place::RecycleBin)];
         let mut seen = Vec::new();
         for room in [None, Some(0.0), Some(5000.0)] {
-            assert_eq!(row_for(DockCombine::Always, apps.clone(), &mut seen, 2, room, true, &[1, 2, 3, 4]), (apps.clone(), Vec::new()));
+            assert_eq!(row_for(DockCombine::Always, apps.clone(), &mut seen, 2, room, true, &[1, 2, 3, 4], &mut 0), (apps.clone(), Vec::new()));
         }
         assert!(seen.is_empty());
     }
@@ -1649,7 +1705,7 @@ mod overflow_tests {
         assert_eq!(combined_when_full(&apps(), icons, false), none);
         assert_eq!(combined_when_full(&apps(), icons - 1.0, false), ["c"]);
         // the row: a combined app is the app's own item, with all its windows; the others have a button for each window
-        let row = |room: f32, seen: &mut Vec<isize>| row_for(DockCombine::Full, apps(), seen, 2, Some(room), true, &[]);
+        let row = |room: f32, seen: &mut Vec<isize>| row_for(DockCombine::Full, apps(), seen, 2, Some(room), true, &[], &mut 0);
         let mut seen = Vec::new();
         let (items, hidden) = row(all - 1.0, &mut seen);
         assert_eq!(names(&items), "P A1 A2 A3 B4 C5 D10 D11 D12 | place");
@@ -1668,11 +1724,11 @@ mod overflow_tests {
         assert_eq!(in_row + hidden_names(&hidden).len(), 12);
         // one app with many windows: one button when they do not fit, all of them when they do
         let many = || vec![app("M", &(1..=30).collect::<Vec<isize>>(), true)];
-        let (items, hidden) = row_for(DockCombine::Full, many(), &mut Vec::new(), 1, Some(1400.0), true, &[]);
+        let (items, hidden) = row_for(DockCombine::Full, many(), &mut Vec::new(), 1, Some(1400.0), true, &[], &mut 0);
         assert_eq!((items, hidden.len()), (many(), 0));
-        assert_eq!(row_for(DockCombine::Full, many(), &mut Vec::new(), 1, Some(5000.0), true, &[]).0.len(), 30);
+        assert_eq!(row_for(DockCombine::Full, many(), &mut Vec::new(), 1, Some(5000.0), true, &[], &mut 0).0.len(), 30);
         // no room known yet (the Dock is still being laid out): a button for each window, nothing combined on a guess
-        assert_eq!(row_for(DockCombine::Full, apps(), &mut Vec::new(), 2, None, true, &[]).0.len(), 15);
+        assert_eq!(row_for(DockCombine::Full, apps(), &mut Vec::new(), 2, None, true, &[], &mut 0).0.len(), 15);
     }
 
     /// A window keeps its place in a Dock's row for as long as it is open anywhere, the first one too, with a button for each
@@ -1685,7 +1741,7 @@ mod overflow_tests {
             let mut seen = Vec::new();
             let mut row = |a: &[isize], open: &[isize], room: f32| {
                 let apps: Vec<DockItem> = [app("A", a, false), app("B", &[9], false)].into_iter().filter(|i| matches!(i, DockItem::App(x) if x.running())).collect();
-                let (items, hidden) = row_for(combine, apps, &mut seen, 0, Some(room), true, open);
+                let (items, hidden) = row_for(combine, apps, &mut seen, 0, Some(room), true, open, &mut 0);
                 (items.iter().filter_map(|i| if let DockItem::App(x) = i { (x.name == "A").then(|| x.windows.clone()) } else { None }).flatten().collect::<Vec<isize>>(), (0..items.len()).filter(|ix| model::follows(&items, *ix)).count(), hidden.len())
             };
             assert_eq!(row(&[1, 2, 3], &[1, 2, 3, 9], 2000.0).0, [1, 2, 3], "{combine:?}");
@@ -1719,7 +1775,7 @@ mod overflow_tests {
         for combine in [DockCombine::Never, DockCombine::Full] {
             for titles in [true, false] {
                 for room in (0..=900).step_by(7) {
-                    let (items, hidden) = row_for(combine, whole.clone(), &mut Vec::new(), 2, Some(room as f32), titles, &[]);
+                    let (items, hidden) = row_for(combine, whole.clone(), &mut Vec::new(), 2, Some(room as f32), titles, &[], &mut 0);
                     let apps = apps_in_row(whole.clone(), &hidden);
                     let firsts: Vec<DockItem> = model::runs(&items).iter().map(|&(first, _)| kind(&items[first])).collect();
                     assert_eq!(firsts, apps.iter().map(kind).collect::<Vec<_>>(), "{combine:?}, room {room}");
@@ -1738,9 +1794,70 @@ mod overflow_tests {
             }
         }
         // an app with all its windows behind the button has no item; one with some of them there has, with all its windows
-        let (items, hidden) = row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 2, Some(420.0), true, &[]);
+        let (items, hidden) = row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 2, Some(420.0), true, &[], &mut 0);
         assert_eq!((names(&items), hidden_names(&hidden)), ("P A1 A2 more | R | place".to_string(), vec![3, 4, 5, 6, 7, 8, 9]));
         assert_eq!(apps_in_row(whole.clone(), &hidden), [whole[0].clone(), whole[1].clone(), DockItem::Overflow, DockItem::Separator, recent, DockItem::Separator, whole[7].clone()]);
+    }
+
+    /// The Dock's own list of the hidden windows, or the desktop, takes the foreground: the window that was in front keeps its button.
+    #[test]
+    fn the_window_last_in_front_keeps_its_button_while_none_of_the_row_is_in_front() {
+        use crate::settings::DockCombine;
+        // room for three window buttons and the overflow button, of A's two windows and B's three
+        let room = least_width(&[button("A", Some(1), false), button("A", Some(2), false), button("B", Some(5), false), DockItem::Overflow], true) + 1.0;
+        let shown = |foreground: isize, front: &mut isize| {
+            let apps = vec![app("A", &[1, 2], foreground == 1), app("B", &[3, 4, 5], foreground == 5)];
+            names(&row_for(DockCombine::Never, apps, &mut Vec::new(), foreground, Some(room), true, &[], front).0)
+        };
+        let mut front = 0;
+        // the last window is in front: it stays, the two before it go
+        assert_eq!(shown(5, &mut front), "A1 A2 B5 more");
+        // nothing of the row is in front (the list of the hidden windows is open): the same row
+        assert_eq!(shown(0, &mut front), "A1 A2 B5 more");
+        // (an island that never saw it in front has nothing to keep)
+        assert_eq!(shown(0, &mut 0), "A1 A2 B3 more");
+        // another window comes to the front: now that one is kept
+        assert_eq!(shown(1, &mut front), "A1 A2 B3 more");
+        assert_eq!(front, 1);
+    }
+
+    /// With the line between the pins and the running apps, and every running app that is not pinned behind the overflow button:
+    /// that line does not stand beside the next one, or at the row's end.
+    #[test]
+    fn the_overflow_button_leaves_no_two_lines_side_by_side_and_none_at_the_end() {
+        use crate::settings::DockCombine;
+        let row = || vec![button("P", None, false), DockItem::Separator, button("A", Some(1), false), button("B", Some(2), false), DockItem::Separator, DockItem::Place(Place::RecycleBin)];
+        let (shown, hidden) = overflow(row(), 1.0, true, 0);
+        assert_eq!((names(&shown), hidden_names(&hidden)), ("P more | place".to_string(), vec![1, 2]));
+        assert_eq!(names(&apps_in_row(row(), &hidden)), "P more | place", "the list with an item for each app is in step");
+        // with no places: no line is left at the row's end
+        let row = || vec![button("P", None, false), DockItem::Separator, button("A", Some(1), false)];
+        let (shown, hidden) = overflow(row(), 1.0, true, 0);
+        assert_eq!(names(&shown), "P more");
+        assert_eq!(names(&apps_in_row(row(), &hidden)), "P more");
+        // a pinned app that runs with two windows, the line, an app that is not pinned, the line and a recent app
+        let pinned = DockItem::App(DockApp { key: "p".into(), name: "P".into(), pinned: true, launch: None, icon: IconSource::Window(0), windows: vec![1, 2], active: true });
+        let recent = DockItem::App(DockApp { key: "r".into(), name: "R".into(), pinned: false, launch: None, icon: IconSource::Window(0), windows: Vec::new(), active: false });
+        let whole = vec![pinned, DockItem::Separator, app("A", &[3], false), DockItem::Separator, recent];
+        // its window in front stays, its other window and the other app go: one line is left, in the row and in the list alike
+        // (then with nothing in front, and all three windows behind the button)
+        for (foreground, row, behind) in [(1, "P1 more | R", vec![2, 3]), (0, "more | R", vec![1, 2, 3])] {
+            let mut apps = whole.clone();
+            if let DockItem::App(a) = &mut apps[0] {
+                a.active = foreground == 1;
+            }
+            let (items, hidden) = row_for(DockCombine::Never, apps.clone(), &mut Vec::new(), foreground, Some(1.0), true, &[], &mut 0);
+            assert_eq!((names(&items), hidden_names(&hidden)), (row.to_string(), behind));
+            let list = apps_in_row(apps, &hidden);
+            assert_eq!(names(&list), row);
+            assert_eq!(rf_win::dock::model::runs(&items).len(), list.len(), "an item for each run");
+        }
+        // the pinned app's only window behind the button, the app that is not pinned in front: the row does not begin with the line
+        let pinned = DockItem::App(DockApp { key: "p".into(), name: "P".into(), pinned: true, launch: None, icon: IconSource::Window(0), windows: vec![1], active: false });
+        let whole = vec![pinned, DockItem::Separator, app("A", &[2], true), app("B", &[3], false)];
+        let (items, hidden) = row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 2, Some(1.0), true, &[], &mut 0);
+        assert_eq!((names(&items), hidden_names(&hidden)), ("A2 more".to_string(), vec![1, 3]));
+        assert_eq!(names(&apps_in_row(whole, &hidden)), "A2 more");
     }
 
     /// The clock's digit alone changes no fit, a tray icon does, and the row always has the room it was fitted to.
