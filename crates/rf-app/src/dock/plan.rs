@@ -614,12 +614,26 @@ fn overflow_place(items: &[DockItem]) -> usize {
     items.iter().rposition(|i| matches!(i, DockItem::App(a) if a.running() || a.pinned)).map_or(0, |ix| ix + 1)
 }
 
+/// Puts the overflow button into a list, at [`overflow_place`]. Of the lines right after it one is left, and none at the list's
+/// end: with every running app that is not pinned behind the button, the line between the pins and them stood beside the places'
+/// line, or ended the row. A line no button is left before goes too (every pinned app behind the button, one that is not pinned in
+/// front). The row and the list with an item for each app ([`apps_in_row`]) have the same lines, so both lose the same ones.
+fn put_overflow(items: &mut Vec<DockItem>) {
+    let at = overflow_place(items);
+    let lines = items[at..].iter().take_while(|i| matches!(i, DockItem::Separator)).count();
+    let left = usize::from(at + lines < items.len());
+    items.drain(at..at + lines.saturating_sub(left));
+    items.insert(at, DockItem::Overflow);
+    let leading = items.iter().take_while(|i| matches!(i, DockItem::Separator)).count();
+    items.drain(..leading);
+}
+
 /// The list [`row_for`] was given, in step with the row it made: an app with no button left is left out and the overflow button
 /// stands where it does in the row, so each item is one run of the row (`model::runs`). The drag and the pin file go by it.
 pub fn apps_in_row(mut apps: Vec<DockItem>, hidden: &[rf_win::dock::DockApp]) -> Vec<DockItem> {
     if !hidden.is_empty() {
         apps.retain(|i| !wholly_hidden(i, hidden));
-        apps.insert(overflow_place(&apps), DockItem::Overflow);
+        put_overflow(&mut apps);
     }
     apps
 }
@@ -710,7 +724,7 @@ pub fn overflow(items: Vec<DockItem>, room: f32, titles: bool, keep: isize) -> (
     shown.reverse();
     hidden.reverse();
     if !hidden.is_empty() {
-        shown.insert(overflow_place(&shown), DockItem::Overflow);
+        put_overflow(&mut shown);
     }
     (shown, hidden)
 }
@@ -1805,6 +1819,45 @@ mod overflow_tests {
         // another window comes to the front: now that one is kept
         assert_eq!(shown(1, &mut front), "A1 A2 B3 more");
         assert_eq!(front, 1);
+    }
+
+    /// With the line between the pins and the running apps, and every running app that is not pinned behind the overflow button:
+    /// that line does not stand beside the next one, or at the row's end.
+    #[test]
+    fn the_overflow_button_leaves_no_two_lines_side_by_side_and_none_at_the_end() {
+        use crate::settings::DockCombine;
+        let row = || vec![button("P", None, false), DockItem::Separator, button("A", Some(1), false), button("B", Some(2), false), DockItem::Separator, DockItem::Place(Place::RecycleBin)];
+        let (shown, hidden) = overflow(row(), 1.0, true, 0);
+        assert_eq!((names(&shown), hidden_names(&hidden)), ("P more | place".to_string(), vec![1, 2]));
+        assert_eq!(names(&apps_in_row(row(), &hidden)), "P more | place", "the list with an item for each app is in step");
+        // with no places: no line is left at the row's end
+        let row = || vec![button("P", None, false), DockItem::Separator, button("A", Some(1), false)];
+        let (shown, hidden) = overflow(row(), 1.0, true, 0);
+        assert_eq!(names(&shown), "P more");
+        assert_eq!(names(&apps_in_row(row(), &hidden)), "P more");
+        // a pinned app that runs with two windows, the line, an app that is not pinned, the line and a recent app
+        let pinned = DockItem::App(DockApp { key: "p".into(), name: "P".into(), pinned: true, launch: None, icon: IconSource::Window(0), windows: vec![1, 2], active: true });
+        let recent = DockItem::App(DockApp { key: "r".into(), name: "R".into(), pinned: false, launch: None, icon: IconSource::Window(0), windows: Vec::new(), active: false });
+        let whole = vec![pinned, DockItem::Separator, app("A", &[3], false), DockItem::Separator, recent];
+        // its window in front stays, its other window and the other app go: one line is left, in the row and in the list alike
+        // (then with nothing in front, and all three windows behind the button)
+        for (foreground, row, behind) in [(1, "P1 more | R", vec![2, 3]), (0, "more | R", vec![1, 2, 3])] {
+            let mut apps = whole.clone();
+            if let DockItem::App(a) = &mut apps[0] {
+                a.active = foreground == 1;
+            }
+            let (items, hidden) = row_for(DockCombine::Never, apps.clone(), &mut Vec::new(), foreground, Some(1.0), true, &[], &mut 0);
+            assert_eq!((names(&items), hidden_names(&hidden)), (row.to_string(), behind));
+            let list = apps_in_row(apps, &hidden);
+            assert_eq!(names(&list), row);
+            assert_eq!(rf_win::dock::model::runs(&items).len(), list.len(), "an item for each run");
+        }
+        // the pinned app's only window behind the button, the app that is not pinned in front: the row does not begin with the line
+        let pinned = DockItem::App(DockApp { key: "p".into(), name: "P".into(), pinned: true, launch: None, icon: IconSource::Window(0), windows: vec![1], active: false });
+        let whole = vec![pinned, DockItem::Separator, app("A", &[2], true), app("B", &[3], false)];
+        let (items, hidden) = row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 2, Some(1.0), true, &[], &mut 0);
+        assert_eq!((names(&items), hidden_names(&hidden)), ("A2 more".to_string(), vec![1, 3]));
+        assert_eq!(names(&apps_in_row(whole, &hidden)), "A2 more");
     }
 
     /// The clock's digit alone changes no fit, a tray icon does, and the row always has the room it was fitted to.
