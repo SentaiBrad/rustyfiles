@@ -524,14 +524,15 @@ impl MiddleIsland {
             loop {
                 // which apps this monitor's dock shows (every app, unless apps are shown where their windows are: then only the windows
                 // on this monitor count, and the question is asked here, off the UI thread, of each window)
-                let (rule, this_monitor, shared, recent, each_window, pins) = this
+                let (rule, this_monitor, shared, recent, each_window, pins, seen) = this
                     .update(cx, |me, cx| {
                         let (rule, monitor) = host::apps_rule(me.mon, cx);
                         let pins: Vec<PinnedApp> = me.left_own.iter().chain(&me.pins).cloned().collect();
                         let s = cx.try_global::<Settings>();
-                        (rule, monitor, host::dock_count(cx) > 1, s.is_some_and(|s| s.dock_recent_apps), s.is_some_and(|s| s.dock_combine != crate::settings::DockCombine::Always), pins)
+                        let each_window = s.is_some_and(|s| s.dock_combine != crate::settings::DockCombine::Always);
+                        (rule, monitor, host::dock_count(cx) > 1, s.is_some_and(|s| s.dock_recent_apps), each_window, pins, if each_window { me.seen_windows.clone() } else { Vec::new() })
                     })
-                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false, false, Vec::new()));
+                    .unwrap_or((rf_win::dock::monitors::AppsWhere::Everywhere, 0, false, false, false, Vec::new(), Vec::new()));
                 // the windows of a packaged app are given their process's package id first, so they meet the app's pin; the listing is the
                 // docks' one (`task_feed.rs`), this island only applies its own monitor's rule to it
                 let (groups, everywhere, open, claims) = cx
@@ -539,7 +540,11 @@ impl MiddleIsland {
                     .spawn(async move {
                         let groups = super::task_feed::running_groups(shared);
                         // (every open window, before this monitor's rule leaves some out: `open_everywhere`)
-                        let open: Vec<isize> = if each_window { groups.iter().flat_map(|(_, tasks)| tasks.iter().map(|t| t.hwnd)).collect() } else { Vec::new() };
+                        let mut open: Vec<isize> = if each_window { groups.iter().flat_map(|(_, tasks)| tasks.iter().map(|t| t.hwnd)).collect() } else { Vec::new() };
+                        // A window on another virtual desktop is not listed, and it is still open: its button keeps its place for
+                        // when the desktop comes back (the buttons of an app changed places after a visit to another desktop).
+                        let elsewhere: Vec<isize> = seen.into_iter().filter(|w| !open.contains(w) && rf_win::window::exists(*w)).collect();
+                        open.extend(elsewhere);
                         // the recent apps: their file is read here the first time, and every running app's key is kept before this
                         // monitor's rule leaves some out (an app running on another dock is not a recent one)
                         let everywhere: Vec<String> = if recent {
