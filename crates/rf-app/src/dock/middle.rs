@@ -1653,15 +1653,22 @@ impl MiddleIsland {
         }
     }
 
-    /// The overflow button's click: the list of the windows behind it, their titles as the task list last gave them.
+    /// The overflow button's click: the list of the windows behind it, their titles read now. With the titles off the buttons, a
+    /// window that only changed its title is not news to the island (`task_feed`), and the list showed the title it had before.
     fn open_overflow(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(anchor_x) = self.icon_anchor_x(ix, cx) else { return };
         let scale = host::env_on(self.mon, cx).scale;
-        let title = |hwnd: isize| self.last_groups.iter().flat_map(|(_, tasks)| tasks).find(|t| t.hwnd == hwnd).map(|t| t.title.clone()).unwrap_or_default();
+        // (of another program's window Windows answers from its own copy of the caption: a program that does not respond cannot
+        // hold this up; a window of this process keeps the title the task list gave)
+        let title = |hwnd: isize| rf_win::dock::winops::foreign_window_title(hwnd).filter(|t| !t.is_empty()).or_else(|| self.last_groups.iter().flat_map(|(_, tasks)| tasks).find(|t| t.hwnd == hwnd).map(|t| t.title.clone())).unwrap_or_default();
         let rows = self
             .overflow
             .iter()
-            .flat_map(|a| a.windows.iter().map(move |hwnd| (*hwnd, format!("app:{}", a.key))))
+            // (the key the picture was loaded under, `load_icons`: two pins of one program have a key each)
+            .flat_map(|a| {
+                let key = app_icon_key(&self.whole, a);
+                a.windows.iter().map(move |hwnd| (*hwnd, key.clone()))
+            })
             .map(|(hwnd, key)| super::island_menu::WindowRow { hwnd, title: title(hwnd), icon: self.levels.get(&key).map(|l| l.pick(16.0 * scale).clone()).or_else(|| self.icons.get(&key)) })
             .collect();
         hover_preview::clicked(cx);

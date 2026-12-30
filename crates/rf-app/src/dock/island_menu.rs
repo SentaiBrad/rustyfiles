@@ -556,6 +556,8 @@ fn open_now(req: MenuRequest, windows: Vec<WindowRow>, cx: &mut App) {
     let ime = req.ime.clone();
     let _ = handle.update(cx, |v, _, cx| {
         v.windows = windows;
+        // (the view is kept between openings: the list opens at its top, not where the last one was scrolled to)
+        v.scroll = ScrollHandle::new();
         v.on_open(items, ime, req.glass.clone(), cx)
     });
     let k = if req.kind == host::Kind::Middle { host::size_on(req.mon, cx) } else { host::side_size_on(req.mon, cx) };

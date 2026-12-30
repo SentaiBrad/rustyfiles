@@ -27,6 +27,14 @@ pub fn window_title(hwnd: isize) -> String {
     if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
 }
 
+/// [`window_title`] of another program's window. `None` for a window of this process: Windows asks such a window itself for its
+/// title, with a message sent from the thread that asks, and the interface thread must not wait for one.
+pub fn foreign_window_title(hwnd: isize) -> Option<String> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h(hwnd), Some(&mut pid)) };
+    (pid != 0 && pid != unsafe { GetCurrentProcessId() }).then(|| window_title(hwnd))
+}
+
 /// Whether the window is minimised.
 pub fn is_minimized(hwnd: isize) -> bool {
     hwnd != 0 && unsafe { IsIconic(h(hwnd)).as_bool() }
