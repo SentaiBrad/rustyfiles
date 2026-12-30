@@ -197,6 +197,8 @@ pub struct MiddleIsland {
     /// window open on any monitor: one that is away from this row keeps its place (`model::split_windows`).
     seen_windows: Vec<isize>,
     open_everywhere: Vec<isize>,
+    /// The window of this island's row that was last in front (`plan::row_for`).
+    front_window: isize,
     items: Vec<DockItem>,
     /// With a button for each window: the list with an item for each app, which the numbers of Win+1.. count, and the same without
     /// the apps that have no button left (`plan::apps_in_row`), which a drag and the pin file go by. Both empty with "Always".
@@ -390,6 +392,7 @@ impl MiddleIsland {
             given,
             seen_windows: Vec::new(),
             open_everywhere: Vec::new(),
+            front_window: 0,
             items: Vec::new(),
             whole: Vec::new(),
             apps: Vec::new(),
@@ -642,7 +645,7 @@ impl MiddleIsland {
         if each_window {
             self.room = host::middle_room_on(self.mon, self.room, cx);
         }
-        let (mut items, hidden) = plan::row_for(combine, items, &mut self.seen_windows, foreground, self.room, super::thin::window_titles(), &self.open_everywhere);
+        let (mut items, hidden) = plan::row_for(combine, items, &mut self.seen_windows, foreground, self.room, super::thin::window_titles(), &self.open_everywhere, &mut self.front_window);
         if each_window {
             name_by_window(&mut items, &self.last_groups);
         }

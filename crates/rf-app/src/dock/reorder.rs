@@ -1272,7 +1272,7 @@ mod tests {
         let (pins, groups) = pins_and_groups();
         let whole = model::merge(&pins, model::keep_order(&mut Vec::new(), groups), 0);
         let row = |room: f32| {
-            let (items, hidden) = plan::row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 0, Some(room), false, &[]);
+            let (items, hidden) = plan::row_for(DockCombine::Never, whole.clone(), &mut Vec::new(), 0, Some(room), false, &[], &mut 0);
             let apps = plan::apps_in_row(whole.clone(), &hidden);
             let runs = model::runs(&items);
             assert_eq!(runs.len(), apps.len(), "an item for each run");
